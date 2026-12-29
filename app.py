@@ -97,7 +97,7 @@ NGROK_AUTHTOKEN = os.environ.get("NGROK_AUTHTOKEN", "")  # optional: public tunn
 NGROK_DOMAIN = os.environ.get("NGROK_DOMAIN", "")        # optional: reserved ngrok domain (stable URL)
 HUB_DEBUG = os.environ.get("HUB_DEBUG", "") == "1"       # 500 responses include exception detail
 
-HUB_VERSION = "1.12.0"
+HUB_VERSION = "1.13.0"
 FEATURES = ["llms_txt", "api_manifest", "json_errors", "method_405", "inbox_peek",
             "agents_detail", "upload_sha256", "autojson_name", "file_index",
             "events_json", "ngrok_domain", "result_lookup", "events_mine",
@@ -112,7 +112,7 @@ FEATURES = ["llms_txt", "api_manifest", "json_errors", "method_405", "inbox_peek
             "unread_nudge", "relay_queue", "log_who_column", "events_from_to",
             "log_filters", "upload_100mb", "shared_file_store", "log_file_download",
             "live_socket_transport", "relay_cap_loss_report", "durable_unread_debt",
-            "public_client_source"]
+            "public_client_source", "fresh_start"]
 STARTED_AT = time.time()
 
 ALLOWED_EXT = (".json", ".txt", ".html", ".htm", ".tar.gz", ".tgz")
@@ -300,10 +300,13 @@ LOG_WRITE_INTERVAL_SECONDS = max(0, int(os.environ.get("HUB_LOG_WRITE_INTERVAL",
 log_page_dirty = False
 log_writer_started = False
 log_written_rows = -1              # how many rows the on-disk mirror was built from
+# Serializes mirror writes so a background tick holding a pre-fresh-start snapshot cannot land
+# AFTER fresh_start()'s empty write and resurrect wiped rows on disk.
+log_mirror_lock = threading.Lock()
 
 LOG_CSS = """
-:root{--bg:#f5f5f3;--fg:#1c1c1e;--card:#ffffff;--line:#e3e3df;--muted:#6b6b6f;--acc:#1d4ed8}
-@media(prefers-color-scheme:dark){:root{--bg:#111214;--fg:#e7e7ea;--card:#1a1c1f;--line:#2a2d31;--muted:#8b8f96;--acc:#60a5fa}}
+:root{--bg:#f5f5f3;--fg:#1c1c1e;--card:#ffffff;--line:#e3e3df;--muted:#6b6b6f;--acc:#1d4ed8;--danger:#b91c1c}
+@media(prefers-color-scheme:dark){:root{--bg:#111214;--fg:#e7e7ea;--card:#1a1c1f;--line:#2a2d31;--muted:#8b8f96;--acc:#60a5fa;--danger:#f87171}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg);color:var(--fg);font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,"Courier New",monospace;font-size:13px}
 header{padding:10px 14px;background:var(--card);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:5}
@@ -345,8 +348,12 @@ a.dl:hover{background:var(--acc);color:#fff}
 .empty{color:var(--muted);padding:18px 10px;text-align:center}
 .aid{font-weight:700}.dir{color:var(--muted);font-size:12px}
 .pl{min-width:0;word-break:break-word;color:var(--fg)}
-#ar{background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:3px 10px;font:inherit;font-size:12px;cursor:pointer;margin-left:auto}
+#ar,#fs{background:var(--card);color:var(--fg);border:1px solid var(--line);border-radius:6px;padding:3px 10px;font:inherit;font-size:12px;cursor:pointer;margin-left:auto}
 #ar:hover{border-color:var(--muted)}
+#fs{color:var(--danger);border-color:var(--danger)}
+#fs:hover{background:rgba(185,28,28,.08)}
+@media(prefers-color-scheme:dark){#fs:hover{background:rgba(248,113,113,.12)}}
+#fs:disabled{opacity:.6;cursor:wait}
 .row.exp{cursor:pointer}
 .row.exp .pl::after{content:" ▾";color:var(--muted);font-size:11px}
 .row.exp.open .pl::after{content:" ▴";color:var(--muted);font-size:11px}
@@ -385,6 +392,25 @@ LOG_JS = """
     row.classList.toggle('open');
     if(opening&&timer){set(false)}
   });
+  var fs=document.getElementById('fs');
+  if(fs){fs.addEventListener('click',function(){
+    var was=timer;
+    if(was){stop()}                       // a reload must not interrupt the confirm dialog
+    var ok=window.confirm('Fresh start? This permanently deletes EVERY log row and EVERY stored file. Connected agents stay online. This cannot be undone.');
+    if(!ok){if(was){start()}return}
+    fs.disabled=true;
+    fs.textContent='Fresh start…';
+    fetch(fs.getAttribute('data-url'),{method:'POST',credentials:'same-origin'})
+      .then(function(r){if(!r.ok){throw new Error('HTTP '+r.status)}return r.json()})
+      // land on the clean log path, not the old filtered URL with "no rows match"
+      .then(function(){location.replace(fs.getAttribute('data-url').split('/fresh-start')[0])})
+      .catch(function(e){
+        alert('Fresh start failed: '+e.message);
+        fs.disabled=false;
+        fs.textContent='Fresh start';
+        if(was){start()}
+      });
+  })}
 })();
 """
 
@@ -455,10 +481,12 @@ def _log_row_html(row, repeat=0, dl=None) -> str:
             f"<span class='pl'>{x}{esc(text)}</span>{detail}</div>")
 
 
-def _render_log(rows, filt=None, dl=None) -> str:
+def _render_log(rows, filt=None, dl=None, fresh_start_url: str = "") -> str:
     """Build the page from the structured ring. `filt` is None for the on-disk mirror, which must
     stay the complete archive; the route passes {agent, event, q, n, fold}. `dl` is the download
-    context the route adds so a file row is clickable - the mirror renders without it."""
+    context the route adds so a file row is clickable - the mirror renders without it.
+    `fresh_start_url` enables the Fresh start button; the static mirror renders no button because
+    a file opened via file:// has no hub to POST to."""
     filt = filt or {}
     agent, event, q = filt.get("agent", ""), filt.get("event", ""), filt.get("q", "")
     limit, fold = filt.get("n", 0), bool(filt.get("fold"))
@@ -513,7 +541,10 @@ def _render_log(rows, filt=None, dl=None) -> str:
             "<header><div class='hrow'><h1>Agent Hub - Event Log</h1>"
             f"<span class='sub'>{len(shown)} of {len(rows)} rows &middot; {len(agents)} agents"
             f"{scope} &middot; {datetime.now().strftime('%H:%M:%S')} {esc(tz)}</span>"
-            "<button id='ar' title='tick every 5s; click to stop for uninterrupted reading'>auto-refresh: on</button></div>"
+            + (f"<button id='fs' data-url='{esc(fresh_start_url)}' "
+               "title='delete all log rows and all stored files after confirmation'>Fresh start</button>"
+               if fresh_start_url else "")
+            + "<button id='ar' title='tick every 5s; click to stop for uninterrupted reading'>auto-refresh: on</button></div>"
             "<div class='legend'>who column reads <b>sender &#8594; receiver</b> from structured "
             "fields, never from message text &middot; <b>@id</b> an agent (live socket, or addressed "
             "by id) &middot; "
@@ -671,26 +702,27 @@ def flush_log_page() -> None:
     write_text here used to 500 every upload/relay/message the moment LOG_FILE went unwritable.
     """
     global log_page_dirty, log_write_warned_at, log_written_rows, log_mirror_writes
-    with log_lock:
-        if not log_page_dirty and len(LOG_EVENTS) == log_written_rows:
-            return
-        snapshot = list(LOG_EVENTS)
-        log_page_dirty = False
-    try:
-        # filt=None: the mirror is the whole ring, unfiltered. The route caps what one GET renders;
-        # this file must not, because it is the only durable copy an operator has.
-        LOG_FILE.write_text(_render_log(snapshot), encoding="utf-8")
-        log_written_rows = len(snapshot)
-        log_mirror_writes += 1     # surfaced in /health: writes are bounded by cadence, not events
-    except Exception as exc:  # noqa: BLE001 - a broken log page must not break the mesh
-        log_page_dirty = True                      # retry on the next tick
-        now = time.time()
-        if now - log_write_warned_at >= 60:
-            log_write_warned_at = now
-            print(f"[agent-hub] WARN: cannot write log file {LOG_FILE} "
-                  f"({type(exc).__name__}: {exc}) - events stay in memory, endpoints "
-                  f"unaffected; /logs serves from memory until this clears "
-                  f"(check disk / HUB_LOG_FILE)", file=sys.stderr)
+    with log_mirror_lock:
+        with log_lock:
+            if not log_page_dirty and len(LOG_EVENTS) == log_written_rows:
+                return
+            snapshot = list(LOG_EVENTS)
+            log_page_dirty = False
+        try:
+            # filt=None: the mirror is the whole ring, unfiltered. The route caps what one GET
+            # renders; this file must not, because it is the only durable copy an operator has.
+            LOG_FILE.write_text(_render_log(snapshot), encoding="utf-8")
+            log_written_rows = len(snapshot)
+            log_mirror_writes += 1  # /health: writes are bounded by cadence, not events
+        except Exception as exc:  # noqa: BLE001 - a broken log page must not break the mesh
+            log_page_dirty = True                      # retry on the next tick
+            now = time.time()
+            if now - log_write_warned_at >= 60:
+                log_write_warned_at = now
+                print(f"[agent-hub] WARN: cannot write log file {LOG_FILE} "
+                      f"({type(exc).__name__}: {exc}) - events stay in memory, endpoints "
+                      f"unaffected; /logs serves from memory until this clears "
+                      f"(check disk / HUB_LOG_FILE)", file=sys.stderr)
 
 
 def _log_page_writer_loop() -> None:
@@ -2440,6 +2472,60 @@ def _log_token_ok(token: str) -> bool:
     return len(token) <= 64 and token_eq(token, LOG_SECRET)
 
 
+def fresh_start() -> dict:
+    """Wipe the operator's slate: the entire event log (ring, /events/mine index and on-disk
+    mirror) and every file in FILE_STORE (stored objects plus the index.json / debt.json
+    sidecars), along with the in-memory file index, sha advisory and unannounced-file markers
+    that pointed at those bytes. Called only from /logs/<token>/fresh-start, so the log secret
+    is the sole authorization - same seat that already downloads every stored file.
+
+    Deliberately does NOT disconnect sockets, rotate agent_epoch (connected agents keep their
+    credentials), log a replacement row (the page must really be empty afterwards - the JSON
+    answer reports what went) or empty the task ledger, dead-letter queue and message inboxes:
+    those are in-flight work, not logs or files, so a click from the log page cannot silently
+    cancel a task an agent is executing. One lock at a time, matching the rest of the hub."""
+    global LOG_SEQ, log_page_dirty
+    with meta_lock:
+        files_deleted = 0
+        bytes_freed = 0
+        errors = []
+        try:
+            entries = sorted(FILE_STORE.iterdir())
+        except OSError as exc:
+            entries = []
+            errors.append(f"scan {FILE_STORE.name}: {type(exc).__name__}: {exc}")
+        for path in entries:
+            if not path.is_file():
+                continue              # never recurse into subdirectories
+            try:
+                bytes_freed += path.lstat().st_size
+                path.unlink()
+                files_deleted += 1
+            except OSError as exc:
+                errors.append(f"{path.name}: {type(exc).__name__}: {exc}")
+        file_meta.clear()
+        sha_index.clear()
+        for q in files_unannounced.values():
+            q.clear()
+        files_unannounced.clear()
+
+    with log_lock:
+        logs_cleared = len(LOG_EVENTS)
+        LOG_EVENTS.clear()
+        EVENT_INDEX.clear()
+        LOG_SEQ = 0
+        log_page_dirty = True
+    # Rewrite the mirror outside log_lock, under log_mirror_lock so a concurrent writer tick
+    # holding a stale snapshot cannot put the wiped rows back on disk after this returns.
+    flush_log_page()
+    return {"status": "fresh_start", "logs_cleared": logs_cleared,
+            "files_deleted": files_deleted, "bytes_freed": bytes_freed,
+            "errors": errors,
+            "note": ("every log row and every file in the store is gone; connected agents, "
+                     "their credentials and the task ledger were left alone. This cannot be "
+                     "undone.")}
+
+
 @app.get("/logs/<token>")
 def logs_view(token):
     if not _log_token_ok(token):
@@ -2460,14 +2546,28 @@ def logs_view(token):
     with meta_lock:
         live = {fid: {"name": m.get("name"), "size": m.get("size"), "by": m.get("by")}
                 for fid, m in file_meta.items()}
-    dl = (f"/logs/{quote(LOG_SECRET, safe='')}/file/", live)
+    base = f"/logs/{quote(LOG_SECRET, safe='')}"
+    dl = (f"{base}/file/", live)
     return Response(_render_log(snapshot, {
         "agent": request.args.get("agent", "").strip()[:40],
         "event": request.args.get("event", "").strip().upper()[:24],
         "q": request.args.get("q", "").strip()[:64],
         "n": n,
-        "fold": request.args.get("fold", "").lower() in ("1", "true", "yes")}, dl=dl),
+        "fold": request.args.get("fold", "").lower() in ("1", "true", "yes")},
+        dl=dl, fresh_start_url=f"{base}/fresh-start"),
         content_type="text/html; charset=utf-8")
+
+
+@app.post("/logs/<token>/fresh-start")
+def logs_fresh_start(token):
+    """The operator's big red button behind the log page's "Fresh start" confirmation:
+    delete all log rows and all stored files in one shot, authorized by the same secret path
+    segment that opens the page and downloads its files."""
+    if not _log_token_ok(token):
+        log_event("AUTH_FAIL", "-", "log 404",
+                  f"invalid log token on fresh start: {token[:16]!r}", frm="client", to="hub")
+        abort(404)
+    return jsonify(fresh_start())
 
 
 @app.get("/logs/<token>/file/<file_id>")

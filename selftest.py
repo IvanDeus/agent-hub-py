@@ -227,9 +227,13 @@ def main() -> int:
     # not), and /agents carrying engine.io's live transport. Measured on this build: 26,971 chars
     # render against the old ceiling - 29 chars of headroom, which is the 12-B mistake again, so
     # the number was already fiction rather than a bound. ~2,000 of headroom restored on purpose.
+    # v1.13 moves it 29,000 -> 30,000: the Fresh start endpoint, its response keys and the
+    # irreversible-button footgun add 281 chars over the v1.12 render (measured: 27,521 ->
+    # 28,802 characters), leaving only 198 against the old guard - the same 12-B mistake again,
+    # so restore ~1,200 of headroom on purpose.
     # `len(r.text)` counts CHARACTERS, not bytes - labelling it "bytes" below is how a README
     # claim once came out 24 B off its own arithmetic.
-    check("llms.txt sane size", 0 < len(llms) < 29000, f"{len(llms)} chars")
+    check("llms.txt sane size", 0 < len(llms) < 30000, f"{len(llms)} chars")
     drift = [e["path"] for e in manifest.get("endpoints", []) if e["path"] not in llms]
     check("docs drift: every /api path appears in /llms.txt", not drift, str(drift))
     # The gap this closes: the guide used to say `python3 mock_agent.py ...` without ever saying the
@@ -555,10 +559,22 @@ def main() -> int:
     check("logs wrong token = 404", r.status_code == 404)
     r = requests.get(f"{s}/logs/wrong-token-9x/events.json", timeout=T)
     check("events.json wrong token = 404", r.status_code == 404)
+    r = requests.post(f"{s}/logs/wrong-token-9x/fresh-start", timeout=T)
+    check("fresh-start wrong token = 404", r.status_code == 404, f"{r.status_code} {r.text[:80]}")
+    check("api manifest declares fresh-start endpoint",
+          any(e.get("path") == "/logs/{LOG_SECRET_TOKEN}/fresh-start"
+              for e in manifest.get("endpoints", [])))
     if args.logtoken:
         r = requests.get(f"{s}/logs/{args.logtoken}/events.json?limit=5", timeout=T)
         check("events.json 200 structured",
               r.ok and {"events", "count", "total", "newest_last"} <= set(jval(r)), r.text[:120])
+        # Non-destructive: never call the endpoint here, a selftest must not wipe a live hub.
+        r = requests.get(f"{s}/logs/{args.logtoken}", timeout=T)
+        fs_at, ar_at = r.text.find("id='fs'"), r.text.find("id='ar'")
+        check("log page has Fresh start button left of auto-refresh",
+              r.ok and "Fresh start" in r.text and 0 < fs_at < ar_at
+              and "window.confirm" in r.text and f"/logs/{args.logtoken}/fresh-start" in r.text,
+              f"fs={fs_at} ar={ar_at}")
 
     # ---- v1.5.2: /logs token check must not 500 on non-ASCII (compare_digest TypeError)
     h404 = {"ngrok-skip-browser-warning": "true"}

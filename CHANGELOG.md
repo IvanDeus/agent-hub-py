@@ -10,6 +10,38 @@ Each entry says what moved, what it cost and how it was measured. The version at
 ([hubdocs.py](hubdocs.py)). So a live hub's own `/api` is the contract it actually serves; this file
 is the history of how it got there, not a second source of truth to drift.
 
+- **v1.13.0** — an operator reset button on the log page (`fresh_start`). The header carries a
+  **Fresh start** button immediately to the left of auto-refresh, styled as a destructive action
+  and guarded by `window.confirm` (auto-refresh is paused while the dialog is open and restored if
+  you cancel). Confirming POSTs `/logs/<LOG_SECRET_TOKEN>/fresh-start` — authorized by the same
+  secret path segment that already opens the page and downloads every stored file — and deletes
+  **every log row and every file**: the `LOG_EVENTS` ring, the `EVENT_INDEX` buckets and `LOG_SEQ`,
+  a rewrite of the `logs.html` mirror, all objects in `FILE_STORE` plus `index.json`/`debt.json`,
+  and the in-memory `file_meta`, `sha_index` and `files_unannounced` that pointed at them. No
+  replacement `SERVER` row is written, so the page really is empty afterwards (`0 of 0 rows`),
+  and the answer reports `{status, logs_cleared, files_deleted, bytes_freed, errors, note}`.
+  Connected sockets, `agent_epoch` (so minted credentials keep working) and the task ledger,
+  dead-letter queue and message inboxes are deliberately left alone: a click from the log page
+  should wipe the audit trail and the shared file store without cancelling work an agent is
+  executing. That boundary is now stated in `/llms.txt`, `/api` and the README, along with the
+  cost of the feature: **the log token is now a wipe credential**, not just a read/download one,
+  so treat `/logs/…` like the master token. One real race surfaced while implementing the wipe:
+  the debounced mirror writer could hold a pre-wipe snapshot of the ring and write it to
+  `logs.html` *after* fresh start had cleared it, resurrecting the deleted history on disk.
+  `flush_log_page()` now serializes its snapshot-and-write under `log_mirror_lock`, so a
+  concurrent tick either lands before the wipe (and is overwritten) or sees `log_page_dirty`
+  and writes the empty page. Verified on an isolated hub: wrong log token ⇒ `404` with nothing
+  deleted; `POST` cleared 350 rows / 34 files and left `events.json`, `/events/mine`, `/files`
+  and `FILE_STORE` empty (including both sidecars); the on-disk mirror stayed at `0 of 0 rows`
+  across subsequent writer ticks; a connected agent remained connected with its credential
+  intact; a fresh upload/download worked immediately afterwards; and a hub restart re-adopted
+  nothing. Docs: `/api` and `/llms.txt` gained the endpoint, its response keys and a footgun
+  (`/llms.txt` 27,521 → 28,802 characters), so the selftest size guard moves **29,000 → 30,000**
+  to restore ~1,200 of headroom rather than repeat the 198-char margin this file warns about.
+  **Suite: 94 / 114 / 162 passed, 0 failed** (+2 non-destructive checks over v1.12.0's
+  92 / 111 / 159: the button sits left of `#ar` with its confirm and target URL, and the
+  manifest declares the endpoint; the suite never calls the destructive route).
+
 - **v1.12.0** — four things the hub said that were not true, and one thing it made harder than it
   needed to be, each measured against a live hub before and after. **(a) `CONNECTED` reported the wrong transport.** The row echoed
   `request.args['transport']`, which is what the session *handshaked* on; a client that handshakes
